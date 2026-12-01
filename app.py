@@ -12,6 +12,21 @@ from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from email.message import EmailMessage
 from functools import wraps
 from pathlib import Path
+from xml.sax.saxutils import escape as xml_escape
+from reportlab.lib import colors as pdf_colors
+from reportlab.lib.enums import TA_RIGHT
+from reportlab.lib.pagesizes import A4
+from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
+from reportlab.pdfbase import pdfmetrics
+from reportlab.pdfbase.ttfonts import TTFont
+from reportlab.platypus import (
+    HRFlowable,
+    Paragraph,
+    SimpleDocTemplate,
+    Spacer,
+    Table,
+    TableStyle,
+)
 from flask import (
     Flask,
     Response,
@@ -37,6 +52,26 @@ HEX_COLOR_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
 RESET_TOKEN_LIFETIME = timedelta(minutes=30)
 RESET_RESEND_COOLDOWN = 60
 MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024
+
+REPORT_FORMATS = ("csv", "pdf")
+PDF_FONT_FILES = {
+    "regular": BASE_DIR / "static" / "fonts" / "NotoSans-Regular.ttf",
+    "bold": BASE_DIR / "static" / "fonts" / "NotoSans-Bold.ttf",
+}
+PDF_FONT_NAMES = {"regular": "TengeSans", "bold": "TengeSans-Bold"}
+PDF_NAVY = pdf_colors.HexColor("#0b0f17")
+PDF_SURFACE = pdf_colors.HexColor("#1b2028")
+PDF_SURFACE_SOFT = pdf_colors.HexColor("#f2f5f9")
+PDF_LINE = pdf_colors.HexColor("#343d4c")
+PDF_LINE_SOFT = pdf_colors.HexColor("#d8dee8")
+PDF_TEXT = pdf_colors.HexColor("#111827")
+PDF_MUTED = pdf_colors.HexColor("#a6adb9")
+PDF_TEXT_MUTED = pdf_colors.HexColor("#5b6575")
+PDF_ACCENT = pdf_colors.HexColor("#3a6ff8")
+PDF_CYAN = pdf_colors.HexColor("#64cff9")
+PDF_GREEN = pdf_colors.HexColor("#36d489")
+PDF_ORANGE = pdf_colors.HexColor("#f49a58")
+PDF_PINK = pdf_colors.HexColor("#f37883")
 
 MONTHS_KZ = (
     "Қаңтар", "Ақпан", "Наурыз", "Сәуір", "Мамыр", "Маусым",
@@ -389,6 +424,10 @@ def init_db():
     try:
         con.executescript(SCHEMA)
         ensure_user_columns(con)
+        # Ескі HTML есептері енді PDF ретінде қайта құрылады.
+        con.execute(
+            "UPDATE reports SET format = 'pdf' WHERE LOWER(format) = 'html'"
+        )
         for row in con.execute("SELECT id FROM users").fetchall():
             ensure_user_categories(con, row[0])
         con.commit()
@@ -2609,7 +2648,7 @@ def report_filters_from_request():
     }
     if filters["type"] not in {item["key"] for item in REPORT_TYPES}:
         filters["type"] = "summary"
-    if filters["format"] not in ("csv", "html"):
+    if filters["format"] not in REPORT_FORMATS:
         filters["format"] = "csv"
     return filters
 
@@ -2747,13 +2786,513 @@ def build_report(db, user_id, filters, bounds):
     }
 
 
-def report_response(preview, fmt, filename):
-    if fmt == "html":
-        html = render_template(
-            "report_print.html", preview=preview, generated_at=datetime.now().strftime("%d.%m.%Y %H:%M")
+def ensure_pdf_fonts():
+    """Бір рет Unicode қарпіні тіркейді: латын, кирилл және ₸."""
+    if "TengeSans" in pdfmetrics.getRegisteredFontNames():
+        return
+    paths = (PDF_FONT_FILES["regular"], PDF_FONT_FILES["bold"])
+    if not all(path.exists() for path in paths):
+        raise RuntimeError("PDF үшін Unicode қарпі табылмады.")
+
+    pdfmetrics.registerFont(TTFont(PDF_FONT_NAMES["regular"], str(paths[0])))
+    pdfmetrics.registerFont(TTFont(PDF_FONT_NAMES["bold"], str(paths[1])))
+    pdfmetrics.registerFontFamily(
+        PDF_FONT_NAMES["regular"],
+        normal=PDF_FONT_NAMES["regular"],
+        bold=PDF_FONT_NAMES["bold"],
+        italic=PDF_FONT_NAMES["regular"],
+        boldItalic=PDF_FONT_NAMES["bold"],
+    )
+
+
+def pdf_money(cents, signed=False):
+    value = Decimal(cents or 0) / Decimal(100)
+    if signed:
+        sign = "+" if value > 0 else "-" if value < 0 else ""
+    else:
+        sign = "-" if value < 0 else ""
+    return f"{sign}{abs(value):,.2f} ₸"
+
+
+def pdf_paragraph(text, style):
+    safe = xml_escape("" if text is None else str(text))
+    safe = safe.replace("\r\n", "<br/>").replace("\n", "<br/>")
+    return Paragraph(safe, style)
+
+
+def pdf_report_styles():
+    base = getSampleStyleSheet()
+    regular = PDF_FONT_NAMES["regular"]
+    bold = PDF_FONT_NAMES["bold"]
+    return {
+        "info_label": ParagraphStyle(
+            "TengeInfoLabel", parent=base["BodyText"], fontName=bold,
+            fontSize=8, leading=10, textColor=PDF_TEXT_MUTED,
+        ),
+        "info_value": ParagraphStyle(
+            "TengeInfoValue", parent=base["BodyText"], fontName=regular,
+            fontSize=9, leading=12, textColor=PDF_TEXT,
+        ),
+        "section": ParagraphStyle(
+            "TengeSection", parent=base["Heading2"], fontName=bold,
+            fontSize=12.5, leading=15, textColor=PDF_NAVY,
+            spaceBefore=4, spaceAfter=2,
+        ),
+        "section_sub": ParagraphStyle(
+            "TengeSectionSub", parent=base["BodyText"], fontName=regular,
+            fontSize=8.5, leading=11, textColor=PDF_TEXT_MUTED,
+        ),
+        "table_header": ParagraphStyle(
+            "TengeTableHeader", parent=base["BodyText"], fontName=bold,
+            fontSize=8, leading=10, textColor=pdf_colors.white,
+        ),
+        "cell": ParagraphStyle(
+            "TengeCell", parent=base["BodyText"], fontName=regular,
+            fontSize=8.2, leading=10.5, textColor=PDF_TEXT,
+        ),
+        "cell_right": ParagraphStyle(
+            "TengeCellRight", parent=base["BodyText"], fontName=regular,
+            fontSize=8.2, leading=10.5, textColor=PDF_TEXT, alignment=TA_RIGHT,
+        ),
+        "cell_income": ParagraphStyle(
+            "TengeCellIncome", parent=base["BodyText"], fontName=bold,
+            fontSize=8.2, leading=10.5, textColor=PDF_GREEN, alignment=TA_RIGHT,
+        ),
+        "cell_expense": ParagraphStyle(
+            "TengeCellExpense", parent=base["BodyText"], fontName=bold,
+            fontSize=8.2, leading=10.5, textColor=PDF_ORANGE, alignment=TA_RIGHT,
+        ),
+        "card_label": ParagraphStyle(
+            "TengeCardLabel", parent=base["BodyText"], fontName=bold,
+            fontSize=7.5, leading=9, textColor=PDF_MUTED,
+        ),
+        "card_value": ParagraphStyle(
+            "TengeCardValue", parent=base["BodyText"], fontName=bold,
+            fontSize=13, leading=16, textColor=pdf_colors.white,
+        ),
+        "empty": ParagraphStyle(
+            "TengeEmpty", parent=base["BodyText"], fontName=regular,
+            fontSize=9, leading=12, textColor=PDF_TEXT_MUTED,
+        ),
+        "footer": ParagraphStyle(
+            "TengeFooter", parent=base["BodyText"], fontName=regular,
+            fontSize=7.5, leading=9.5, textColor=PDF_TEXT_MUTED,
+        ),
+    }
+
+
+def pdf_table_style(header_rows=1, right_cols=()):
+    commands = [
+        ("BACKGROUND", (0, 0), (-1, header_rows - 1), PDF_NAVY),
+        ("GRID", (0, 0), (-1, -1), 0.4, PDF_LINE_SOFT),
+        ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+        ("TOPPADDING", (0, 0), (-1, -1), 4),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
+        ("LEFTPADDING", (0, 0), (-1, -1), 5),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 5),
+    ]
+    if header_rows:
+        commands.append(
+            ("ROWBACKGROUNDS", (0, header_rows), (-1, -1),
+             [pdf_colors.white, PDF_SURFACE_SOFT])
         )
-        response = Response(html)
-        response.headers["Content-Type"] = "text/html; charset=utf-8"
+    for col in right_cols:
+        commands.append(("ALIGN", (col, header_rows), (col, -1), "RIGHT"))
+    return TableStyle(commands)
+
+
+def pdf_section(elements, title, styles, subtitle=None):
+    elements.append(pdf_paragraph(title, styles["section"]))
+    if subtitle:
+        elements.append(pdf_paragraph(subtitle, styles["section_sub"]))
+    elements.append(
+        HRFlowable(
+            width="100%", thickness=0.7, color=PDF_LINE_SOFT,
+            spaceBefore=2, spaceAfter=8,
+        )
+    )
+
+
+def pdf_empty_table(text, styles):
+    table = Table([[pdf_paragraph(text, styles["empty"])]], colWidths=[511])
+    table.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (-1, -1), PDF_SURFACE_SOFT),
+        ("BOX", (0, 0), (-1, -1), 0.5, PDF_LINE_SOFT),
+        ("TOPPADDING", (0, 0), (-1, -1), 10),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 10),
+        ("LEFTPADDING", (0, 0), (-1, -1), 10),
+    ]))
+    return table
+
+
+def build_pdf_report(db, user, preview, filters, bounds):
+    ensure_pdf_fonts()
+    styles = pdf_report_styles()
+    regular = PDF_FONT_NAMES["regular"]
+    bold = PDF_FONT_NAMES["bold"]
+    start, end, card_id = bounds
+    user_id = user["id"]
+    generated_at = datetime.now().strftime("%d.%m.%Y %H:%M")
+    report_type_label = next(
+        item["label"] for item in REPORT_TYPES if item["key"] == filters["type"]
+    )
+    card_label = "Барлық карталар" if card_id is None else "Таңдалған карта"
+
+    # Жалпы қалдық панельмен бірдей есептеледі: карталардың бастапқы қалдығы
+    # + барлық кіріс - барлық шығыс. Жинақ бөлек көрсетіледі.
+    all_totals = fetch_totals(db, user_id)
+    cards_opening = db.execute(
+        "SELECT COALESCE(SUM(initial_balance), 0) FROM cards WHERE user_id = ?",
+        (user_id,),
+    ).fetchone()[0] or 0
+    current_balance = (
+        cards_opening + all_totals["deposit"] - all_totals["expense"]
+    )
+
+    sync_savings_accounts(db, user_id)
+    db.commit()
+    savings_summary = fetch_savings_summary(db, user_id)
+    savings_accounts = fetch_savings_accounts(db, user_id)
+    savings_balance = savings_summary["balance"] or 0
+    total_deposits = sum(
+        (account["initial_amount"] or 0) + (account["additional_deposits"] or 0)
+        for account in savings_accounts
+    )
+
+    where = ["user_id = ?", "created_at BETWEEN ? AND ?"]
+    params = [user_id, start.isoformat(), end.isoformat()]
+    if card_id is not None:
+        where.append("card_id = ?")
+        params.append(card_id)
+    sql_where = " AND ".join(where)
+
+    history = db.execute(
+        f"""
+        SELECT t.created_at, t.type, t.category, t.description, t.amount,
+               COALESCE(c.name, 'Картасыз') AS card_name
+        FROM transactions t LEFT JOIN cards c ON c.id = t.card_id
+        WHERE {sql_where.replace('user_id =', 't.user_id =')
+                        .replace('created_at BETWEEN', 't.created_at BETWEEN')
+                        .replace('card_id =', 't.card_id =')}
+        ORDER BY t.created_at, t.id
+        """,
+        params,
+    ).fetchall()
+
+    top_category = db.execute(
+        f"""
+        SELECT category, SUM(amount) AS total FROM transactions
+        WHERE {sql_where} AND type = 'expense'
+        GROUP BY category ORDER BY total DESC LIMIT 1
+        """,
+        params,
+    ).fetchone()
+
+    days = max(1, (end - start).days + 1)
+    income = preview["income"] or 0
+    expense = preview["expense"] or 0
+    tx_count = preview["tx_count"] or 0
+    savings_rate = (income - expense) * 100 / income if income > 0 else 0
+
+    buffer = io.BytesIO()
+    doc = SimpleDocTemplate(
+        buffer,
+        pagesize=A4,
+        leftMargin=42,
+        rightMargin=42,
+        topMargin=152,
+        bottomMargin=52,
+        title="Tenge Financial Report",
+        author=user["username"] or "Tenge",
+        subject=f"{report_type_label} · {start.isoformat()} — {end.isoformat()}",
+        creator="Tenge",
+    )
+    page_width = A4[0] - 84
+
+    def draw_header(canvas, document):
+        canvas.saveState()
+        width, height = A4
+        canvas.setFillColor(PDF_NAVY)
+        canvas.rect(0, height - 132, width, 132, stroke=0, fill=1)
+        canvas.setFillColor(PDF_CYAN)
+        canvas.rect(0, height - 132, width, 4, stroke=0, fill=1)
+        canvas.setFillColor(PDF_CYAN)
+        canvas.setFont(bold, 10)
+        canvas.drawString(42, height - 40, "TENGE")
+        canvas.setFillColor(pdf_colors.white)
+        canvas.setFont(bold, 22)
+        canvas.drawString(42, height - 70, "Tenge Financial Report")
+        canvas.setFillColor(PDF_MUTED)
+        canvas.setFont(regular, 9)
+        canvas.drawString(
+            42, height - 95,
+            f"{report_type_label}  •  {start.isoformat()} — {end.isoformat()}",
+        )
+        canvas.drawString(
+            42, height - 112,
+            f"Generated: {generated_at}  •  {card_label}",
+        )
+        canvas.setFillColor(PDF_TEXT_MUTED)
+        canvas.setFont(regular, 8)
+        canvas.drawString(42, 28, "Tenge • Personal finance")
+        canvas.drawRightString(width - 42, 28, f"Page {document.page}")
+        canvas.restoreState()
+
+    def draw_later_header(canvas, document):
+        canvas.saveState()
+        width, height = A4
+        canvas.setFillColor(PDF_NAVY)
+        canvas.rect(0, height - 58, width, 58, stroke=0, fill=1)
+        canvas.setFillColor(PDF_CYAN)
+        canvas.rect(0, height - 58, width, 3, stroke=0, fill=1)
+        canvas.setFillColor(pdf_colors.white)
+        canvas.setFont(bold, 10)
+        canvas.drawString(42, height - 28, "TENGE")
+        canvas.setFont(regular, 8)
+        canvas.drawRightString(width - 42, height - 28, "Tenge Financial Report")
+        canvas.setFillColor(PDF_TEXT_MUTED)
+        canvas.setFont(regular, 8)
+        canvas.drawString(42, 28, "Tenge • Personal finance")
+        canvas.drawRightString(width - 42, 28, f"Page {document.page}")
+        canvas.restoreState()
+
+    elements = []
+
+    # Пайдаланушы және құжат туралы ақпарат.
+    pdf_section(elements, "User information", styles, "Report owner and generation details")
+    info_rows = [
+        [
+            pdf_paragraph("User", styles["info_label"]),
+            pdf_paragraph(user["username"] or "—", styles["info_value"]),
+            pdf_paragraph("Email", styles["info_label"]),
+            pdf_paragraph(user["email"] or "—", styles["info_value"]),
+        ],
+        [
+            pdf_paragraph("Phone", styles["info_label"]),
+            pdf_paragraph(user["phone"] or "—", styles["info_value"]),
+            pdf_paragraph("City", styles["info_label"]),
+            pdf_paragraph(user["city"] or "—", styles["info_value"]),
+        ],
+        [
+            pdf_paragraph("Birth date", styles["info_label"]),
+            pdf_paragraph(user["birth_date"] or "—", styles["info_value"]),
+            pdf_paragraph("Member since", styles["info_label"]),
+            pdf_paragraph((user["created_at"] or "")[:10] or "—", styles["info_value"]),
+        ],
+        [
+            pdf_paragraph("Report type", styles["info_label"]),
+            pdf_paragraph(report_type_label, styles["info_value"]),
+            pdf_paragraph("Generated at", styles["info_label"]),
+            pdf_paragraph(generated_at, styles["info_value"]),
+        ],
+    ]
+    info_table = Table(info_rows, colWidths=[78, 178, 78, 177])
+    info_table.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (-1, -1), PDF_SURFACE_SOFT),
+        ("GRID", (0, 0), (-1, -1), 0.4, PDF_LINE_SOFT),
+        ("TOPPADDING", (0, 0), (-1, -1), 5),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
+        ("LEFTPADDING", (0, 0), (-1, -1), 7),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 7),
+        ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+    ]))
+    elements.append(info_table)
+    elements.append(Spacer(1, 12))
+
+    # Қаржылық шолу.
+    pdf_section(elements, "Financial overview", styles, preview["note"])
+    card_width = 121
+    gap = 9
+    card_specs = [
+        ("TOTAL INCOME", pdf_money(income), PDF_GREEN),
+        ("TOTAL EXPENSES", pdf_money(expense), PDF_ORANGE),
+        ("CURRENT BALANCE", pdf_money(current_balance), PDF_CYAN),
+        ("SAVINGS & DEPOSITS", pdf_money(savings_balance), PDF_ACCENT),
+    ]
+    card_cells = []
+    for index, (label, value, accent) in enumerate(card_specs):
+        card = Table(
+            [
+                [pdf_paragraph(label, styles["card_label"])],
+                [pdf_paragraph(value, styles["card_value"])],
+            ],
+            colWidths=[card_width],
+        )
+        card.setStyle(TableStyle([
+            ("BACKGROUND", (0, 0), (-1, -1), PDF_NAVY),
+            ("LINEABOVE", (0, 0), (-1, 0), 3, accent),
+            ("TOPPADDING", (0, 0), (-1, -1), 8),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 8),
+            ("LEFTPADDING", (0, 0), (-1, -1), 10),
+            ("RIGHTPADDING", (0, 0), (-1, -1), 8),
+            ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+        ]))
+        card_cells.append(card)
+        if index < len(card_specs) - 1:
+            card_cells.append("")
+    cards_row = Table(
+        [card_cells],
+        colWidths=[card_width, gap, card_width, gap, card_width, gap, card_width],
+    )
+    cards_row.setStyle(TableStyle([
+        ("TOPPADDING", (0, 0), (-1, -1), 0),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 0),
+        ("LEFTPADDING", (0, 0), (-1, -1), 0),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 0),
+    ]))
+    elements.append(cards_row)
+    elements.append(Spacer(1, 12))
+
+    # Жинақтар мен салымдар.
+    pdf_section(
+        elements, "Savings and deposits", styles,
+        f"Accounts: {savings_summary['accounts_count']}  •  "
+        f"Total deposits: {pdf_money(total_deposits)}  •  "
+        f"Accrued interest: {pdf_money(savings_summary['interest'] or 0)}",
+    )
+    if savings_accounts:
+        savings_rows = [[
+            pdf_paragraph("Account", styles["table_header"]),
+            pdf_paragraph("Rate", styles["table_header"]),
+            pdf_paragraph("Deposits, ₸", styles["table_header"]),
+            pdf_paragraph("Withdrawals, ₸", styles["table_header"]),
+            pdf_paragraph("Balance, ₸", styles["table_header"]),
+        ]]
+        for account in savings_accounts:
+            deposits = (account["initial_amount"] or 0) + (account["additional_deposits"] or 0)
+            savings_rows.append([
+                pdf_paragraph(account["name"], styles["cell"]),
+                pdf_paragraph(f"{account['annual_rate']}%", styles["cell_right"]),
+                pdf_paragraph(f"{deposits / 100:,.2f}", styles["cell_right"]),
+                pdf_paragraph(f"{(account['withdrawals'] or 0) / 100:,.2f}", styles["cell_right"]),
+                pdf_paragraph(f"{(account['current_balance'] or 0) / 100:,.2f}", styles["cell_right"]),
+            ])
+        savings_table = Table(savings_rows, colWidths=[171, 55, 95, 95, 95], repeatRows=1)
+        savings_table.setStyle(pdf_table_style(right_cols=(1, 2, 3, 4)))
+        elements.append(savings_table)
+    else:
+        elements.append(pdf_empty_table(
+            "No savings accounts were found for this user.", styles,
+        ))
+    elements.append(Spacer(1, 12))
+
+    # Кезең статистикасы.
+    pdf_section(elements, "Period statistics", styles, f"{start.isoformat()} — {end.isoformat()}")
+    stats_rows = [
+        ("Period length", f"{days} days"),
+        ("Transactions", str(tx_count)),
+        ("Average income per day", pdf_money(income // days)),
+        ("Average expenses per day", pdf_money(expense // days)),
+        ("Average transaction", pdf_money((income + expense) // tx_count) if tx_count else "—"),
+        ("Savings rate", f"{savings_rate:.1f}%"),
+        (
+            "Top expense category",
+            all_categories_fallback(top_category["category"]) if top_category else "—",
+        ),
+        ("Net result for the period", pdf_money(preview["net"], signed=True)),
+    ]
+    stats_table = Table(
+        [[pdf_paragraph(label, styles["info_label"]),
+          pdf_paragraph(value, styles["info_value"])] for label, value in stats_rows],
+        colWidths=[205, 306],
+    )
+    stats_table.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (0, -1), PDF_SURFACE_SOFT),
+        ("GRID", (0, 0), (-1, -1), 0.4, PDF_LINE_SOFT),
+        ("TOPPADDING", (0, 0), (-1, -1), 5),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
+        ("LEFTPADDING", (0, 0), (-1, -1), 8),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 8),
+        ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+    ]))
+    elements.append(stats_table)
+    elements.append(Spacer(1, 12))
+
+    # Таңдалған есеп түрінің деректері (CSV-дегі есеп кестесімен бірдей).
+    pdf_section(elements, "Selected report data", styles, preview["title"])
+    headers = preview["headers"]
+    if preview["rows"]:
+        count = len(headers)
+        if count == 6:
+            widths, right_cols = [62, 52, 90, 72, 115, 120], (3,)
+        elif count == 5:
+            widths, right_cols = [105, 65, 85, 128, 128], (2, 3, 4)
+        elif count == 4:
+            widths, right_cols = [80, 150, 90, 191], (3,)
+        else:
+            widths = [page_width / count] * count
+            right_cols = ()
+        report_rows = [[pdf_paragraph(header, styles["table_header"]) for header in headers]]
+        for row in preview["rows"]:
+            report_rows.append([
+                pdf_paragraph(
+                    cell,
+                    styles["cell_right"] if index in right_cols else styles["cell"],
+                )
+                for index, cell in enumerate(row)
+            ])
+        report_table = Table(report_rows, colWidths=widths, repeatRows=1)
+        report_table.setStyle(pdf_table_style(right_cols=right_cols))
+        elements.append(report_table)
+    else:
+        elements.append(pdf_empty_table(
+            "No data matches the selected filters for this report.", styles,
+        ))
+    elements.append(Spacer(1, 12))
+
+    # Операциялар тарихы: есеп түріне қарамастан нақты деректерден алынады.
+    pdf_section(
+        elements, "Transaction history", styles,
+        "Dates, categories, descriptions and amounts from the selected period",
+    )
+    if history:
+        history_rows = [[
+            pdf_paragraph(label, styles["table_header"]) for label in (
+                "Date", "Category", "Description", "Card", "Type", "Amount, ₸"
+            )
+        ]]
+        for row in history:
+            is_income = row["type"] == "income"
+            amount_style = styles["cell_income"] if is_income else styles["cell_expense"]
+            history_rows.append([
+                pdf_paragraph(row["created_at"], styles["cell"]),
+                pdf_paragraph(all_categories_fallback(row["category"]), styles["cell"]),
+                pdf_paragraph(row["description"] or "—", styles["cell"]),
+                pdf_paragraph(row["card_name"], styles["cell"]),
+                pdf_paragraph("Кіріс" if is_income else "Шығыс", styles["cell"]),
+                pdf_paragraph(
+                    pdf_money(
+                        row["amount"] if is_income else -row["amount"],
+                        signed=True,
+                    ),
+                    amount_style,
+                ),
+            ])
+        history_table = Table(
+            history_rows, colWidths=[60, 80, 137, 105, 45, 84], repeatRows=1,
+        )
+        history_table.setStyle(pdf_table_style(right_cols=(5,)))
+        elements.append(history_table)
+    else:
+        elements.append(pdf_empty_table(
+            "No transactions were found for the selected date range and card.", styles,
+        ))
+
+    doc.build(elements, onFirstPage=draw_header, onLaterPages=draw_later_header)
+    return buffer.getvalue()
+
+
+def report_response(preview, fmt, filename, db=None, user=None, filters=None, bounds=None):
+    if fmt == "pdf":
+        response = Response(
+            build_pdf_report(
+                db or get_db(), user or g.user, preview,
+                filters or report_filters_from_request(),
+                bounds or (date.today(), date.today(), None),
+            )
+        )
+        response.headers["Content-Type"] = "application/pdf"
+        response.headers["Content-Disposition"] = f"attachment; filename={filename}.pdf"
     else:
         buffer = io.StringIO()
         buffer.write("\ufeff")
@@ -2841,6 +3380,10 @@ def download_report():
         preview,
         filters["format"],
         f"tenge-{filters['type']}-{date.today().isoformat()}",
+        db=db,
+        user=g.user,
+        filters=filters,
+        bounds=bounds,
     )
 
 
@@ -2856,9 +3399,18 @@ def download_saved_report(report_id):
         flash("Есеп табылмады.", "error")
         return redirect(url_for("reports"))
 
+    # Ескі сақталған HTML есептері енді PDF ретінде қайта құрылады.
+    fmt = row["format"] if row["format"] in REPORT_FORMATS else "pdf"
+    if fmt != row["format"]:
+        db.execute(
+            "UPDATE reports SET format = ? WHERE id = ? AND user_id = ?",
+            (fmt, report_id, g.user["id"]),
+        )
+        db.commit()
+
     filters = {
         "type": row["report_type"],
-        "format": row["format"],
+        "format": fmt,
         "card_id": str(row["card_id"] or ""),
     }
     bounds, error = validate_report_filters(
@@ -2877,7 +3429,13 @@ def download_saved_report(report_id):
 
     preview = build_report(db, g.user["id"], filters, bounds)
     return report_response(
-        preview, filters["format"], f"tenge-{filters['type']}-{row['date_to']}"
+        preview,
+        filters["format"],
+        f"tenge-{filters['type']}-{row['date_to']}",
+        db=db,
+        user=g.user,
+        filters=filters,
+        bounds=bounds,
     )
 
 
@@ -3400,7 +3958,7 @@ FAQ_ITEMS = (
         "id": "report-download",
         "topic": "budgets",
         "q": "Қаржылық есепті қалай жүктеймін?",
-        "a": "«Есептер» бетінде кезең мен форматты таңдап, «Есепті жүктеу» түймесін басыңыз. Есеп CSV немесе баспаға дайын HTML түрінде алынады.",
+        "a": "«Есептер» бетінде кезең мен форматты таңдап, «Есепті жүктеу» түймесін басыңыз. Есеп CSV немесе PDF түрінде алынады.",
     },
     {
         "id": "security-data",

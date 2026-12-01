@@ -12,6 +12,25 @@
     <span class="date-chip">{{ icon('calendar-days', 15) }} {{ today | date_kz }}</span>
 </div>
 
+<nav class="quick-actions" aria-label="Жылдам әрекеттер">
+    <a href="{{ url_for('transactions', kind='income') }}#add-transaction">
+        <span class="quick-icon quick-icon-green">{{ icon('arrow-down-left', 20) }}</span>
+        <span>Кіріс</span>
+    </a>
+    <a href="{{ url_for('transactions', kind='expense') }}#add-transaction">
+        <span class="quick-icon quick-icon-orange">{{ icon('arrow-up-right', 20) }}</span>
+        <span>Шығыс</span>
+    </a>
+    <a href="{{ url_for('cards') }}#card-transfer">
+        <span class="quick-icon">{{ icon('arrow-left-right', 20) }}</span>
+        <span>Аудару</span>
+    </a>
+    <a href="{{ url_for('savings') }}#add-savings">
+        <span class="quick-icon quick-icon-cyan">{{ icon('piggy-bank', 20) }}</span>
+        <span>Жинақ</span>
+    </a>
+</nav>
+
 <section class="stats-grid" aria-label="Қаржы қорытындысы">
     <article class="stat-card">
         <div class="stat-head">

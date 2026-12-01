@@ -27,7 +27,7 @@
     <span class="tx-main">
         <strong>{{ all_categories.get(t['category'], t['category']) }}</strong>
         <span class="tx-note">
-            {{ t['description'] or 'Сипаттамасыз' }}{% if show_card and t['card_name'] %} · {{ t['card_name'] }} •••• {{ t['card_last_four'] }}{% endif %}
+            <span class="tx-mobile-date">{{ t['created_at'] | date_kz }} · </span>{{ t['description'] or 'Сипаттамасыз' }}{% if show_card and t['card_name'] %} · {{ t['card_name'] }} •••• {{ t['card_last_four'] }}{% endif %}
         </span>
     </span>
 

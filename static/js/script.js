@@ -1,6 +1,15 @@
 (function () {
     "use strict";
 
+    // Мобильді жылдам әрекеттерден келген операция түрін алдын ала таңдау.
+    var requestedKind = new URLSearchParams(window.location.search).get("kind");
+    if (requestedKind === "income" || requestedKind === "expense") {
+        document.querySelectorAll("[data-transaction-form]").forEach(function (form) {
+            var radio = form.querySelector('input[name="type"][value="' + requestedKind + '"]');
+            if (radio) radio.checked = true;
+        });
+    }
+
     // 1. Операция түріне қарай санаттарды сүзу (Шығыс / Кіріс).
     document.querySelectorAll("[data-transaction-form]").forEach(function (form) {
         var select = form.querySelector('select[name="category"]');

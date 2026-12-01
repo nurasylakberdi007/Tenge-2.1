@@ -79,6 +79,9 @@
         {% block header %}
             {% if g.user %}
             <header class="topbar">
+                <a class="mobile-brand" href="{{ url_for('index') }}" aria-label="Tenge — басты бет">
+                    <span class="brand-mark" aria-hidden="true">₸</span>
+                </a>
                 <h1 class="topbar-title">{% block page_title %}Басты бет{% endblock %}</h1>
                 <div class="topbar-actions">
                     <a class="icon-btn{% if request.endpoint in ('reports', 'download_saved_report') %} is-active{% endif %}"
@@ -163,6 +166,31 @@
         <main class="{% if g.user %}page{% else %}public-page{% endif %}">
             {% block content %}{% endblock %}
         </main>
+
+        {% if g.user %}
+        <nav class="mobile-nav" aria-label="Мобильді навигация">
+            <a class="mobile-nav-item{% if request.endpoint == 'index' %} is-active{% endif %}"
+               href="{{ url_for('index') }}"{% if request.endpoint == 'index' %} aria-current="page"{% endif %}>
+                {{ icon('layout-dashboard', 21) }}<span>Басты бет</span>
+            </a>
+            <a class="mobile-nav-item{% if request.endpoint == 'cards' %} is-active{% endif %}"
+               href="{{ url_for('cards') }}"{% if request.endpoint == 'cards' %} aria-current="page"{% endif %}>
+                {{ icon('credit-card', 21) }}<span>Карталар</span>
+            </a>
+            <a class="mobile-nav-item{% if request.endpoint == 'transactions' %} is-active{% endif %}"
+               href="{{ url_for('transactions') }}"{% if request.endpoint == 'transactions' %} aria-current="page"{% endif %}>
+                {{ icon('arrow-left-right', 21) }}<span>Операциялар</span>
+            </a>
+            <a class="mobile-nav-item{% if request.endpoint == 'statistics' %} is-active{% endif %}"
+               href="{{ url_for('statistics') }}"{% if request.endpoint == 'statistics' %} aria-current="page"{% endif %}>
+                {{ icon('chart-no-axes-combined', 21) }}<span>Статистика</span>
+            </a>
+            <a class="mobile-nav-item{% if request.endpoint in ('profile', 'settings') %} is-active{% endif %}"
+               href="{{ url_for('profile') }}"{% if request.endpoint == 'profile' %} aria-current="page"{% endif %}>
+                {{ icon('user', 21) }}<span>Профиль</span>
+            </a>
+        </nav>
+        {% endif %}
 
         {% if not g.user %}
         <footer class="public-footer">
